@@ -186,7 +186,8 @@
 
 
   // ---- motion helpers ----------------------------------------------------------------------------
-  var VM = { psi: 3.4, rho: 6, y: 5.6 };                    // peak joint speeds for blended moves
+  var VM = { psi: 6, rho: 10, y: 9.5, g: 10 };                // cruise speeds
+  var AM = { psi: 28, rho: 46, y: 44, g: 140 };               // accelerations                    // peak joint speeds for blended moves
   var AX = ['psi', 'rho', 'y', 'g'];
   var ST = { psi: 0.36, rho: 0.3, y: 0.28, g: 0.12 };       // smooth times for the hover spring
   function prof(t, a, b) { var u = clamp((t - a) / (b - a), 0, 1); return u * u * u * (u * (u * 6 - 15) + 10); } // minimum-jerk
@@ -253,7 +254,7 @@
     // --- state --------------------------------------------------------------------------------
     var pal = readPalette();
     var cur = anim ? { psi: -PI / 2, rho: 1.7, y: 4.5, g: 1 } : { psi: HOME.psi, rho: HOME.rho, y: HOME.y, g: 0.5 };
-    var tgt = { psi: HOME.psi, rho: HOME.rho, y: HOME.y, g: 0.5 }, vel = { psi: 0, rho: 0, y: 0, g: 0 }, mvn = null;
+    var tgt = { psi: HOME.psi, rho: HOME.rho, y: HOME.y, g: 0.5 }, vel = { psi: 0, rho: 0, y: 0, g: 0 }, acc = { psi: 0, rho: 0, y: 0, g: 0 }, goal = { psi: HOME.psi, rho: HOME.rho, y: HOME.y, g: 0.5 }, mvn = null;
     var held = null, onStage = null, want = null, need = false, busy = false, pumping = false, parkReq = false, quiet = false, touched = false, hotId = null, toStage = false;
     var state = 'IDLE', raf = 0, last = 0, teleT = 0, dirty = true, joints = {}, visible = true, introT0 = performance.now();
     var cam = { yaw: 0, pitch: 22 * A, sway: anim }, focus = 0, focusV = 0, camX = 0, camXV = 0, simT = 0;
@@ -437,10 +438,22 @@
       var dt = Math.min(0.05, (t - last) / 1000 || 0.016); last = t; simT += anim ? dt : 0;
       var moving = false, k, r, i;
       if (mvn) {
-        var tt = (t - mvn.t0) / mvn.dur, u = Math.min(tt, 1);
-        for (i = 0; i < 4; i++) { k = AX[i]; var w = mvn.win[k]; cur[k] = mvn.from[k] + (mvn.to[k] - mvn.from[k]) * prof(u, w[0], w[1]); }
+        var m = mvn, ok = true, n = Math.max(1, Math.ceil(dt / 0.01)), h = dt / n, gate = m.gate ? ease((cur.y - 1.5) / 0.9) : 1, s2;
+        for (s2 = 0; s2 < n; s2++) for (i = 0; i < 4; i++) {
+          k = AX[i];
+          var d = m.to[k] - cur[k], ad = Math.abs(d), sg = d < 0 ? -1 : 1, vm = m.vm[k] * (i < 2 ? gate : 1), am = m.am[k];
+          var vd = sg * Math.min(vm, Math.sqrt(1.1 * am * ad), ad * 12);       // cruise, brake early, ease into the target
+          var ad2 = clamp((vd - vel[k]) / 0.05, -am, am), jm = am / 0.09;       // jerk-limited acceleration
+          acc[k] += clamp(ad2 - acc[k], -jm * h, jm * h); vel[k] += acc[k] * h; cur[k] += vel[k] * h;
+          if ((m.to[k] - cur[k]) * sg < 0) { cur[k] = m.to[k]; vel[k] = 0; acc[k] = 0; }
+        }
+        for (i = 0; i < 4; i++) { k = AX[i]; if (Math.abs(m.to[k] - cur[k]) > m.tol[k]) ok = false; }
         moving = true;
-        if (tt >= 1) { var done = mvn.resolve; for (i = 0; i < 4; i++) { k = AX[i]; cur[k] = mvn.to[k]; tgt[k] = mvn.to[k]; vel[k] = 0; } mvn = null; done(); }
+        if (ok) {
+          var done = m.resolve;
+          for (i = 0; i < 4; i++) { k = AX[i]; tgt[k] = m.to[k]; if (m.rest) { cur[k] = m.to[k]; vel[k] = 0; acc[k] = 0; } }
+          mvn = null; done();
+        }
       } else {
         for (i = 0; i < 4; i++) {
           k = AX[i]; r = damp(cur[k], tgt[k], vel[k], ST[k], dt); cur[k] = r[0]; vel[k] = r[1];
@@ -485,43 +498,43 @@
     // --- choreography: blended minimum-jerk moves ----------------------------------------------------------
     function doMove(to, opt) {
       opt = opt || {};
-      var from = { psi: cur.psi, rho: cur.rho, y: cur.y, g: cur.g }, dest = {};
-      AX.forEach(function (k) { dest[k] = to[k] === undefined ? from[k] : to[k]; });
-      if (reduce) { AX.forEach(function (k) { cur[k] = tgt[k] = dest[k]; vel[k] = 0; }); syncNow(); return Promise.resolve(); }
-      var win = { psi: [0, 1], rho: [0, 1], y: [0, 1], g: [0, 1] };
-      if (opt.style === 'upover') { win.y = [0, 0.55]; win.psi = [0.22, 1]; win.rho = [0.22, 1]; }
-      var dur = opt.dur || Math.max(0.42, 1.875 * Math.max(Math.abs(dest.psi - from.psi) / VM.psi, Math.abs(dest.rho - from.rho) / VM.rho, Math.abs(dest.y - from.y) / (opt.vy || VM.y)));
-      if (opt.style === 'upover') dur *= 1.12;
+      var dest = {}, tol = { psi: 0.02, rho: 0.04, y: 0.04, g: 0.05 };
+      AX.forEach(function (k) { dest[k] = to[k] === undefined ? goal[k] : to[k]; goal[k] = dest[k]; if (opt.tol && opt.tol[k] !== undefined) tol[k] = opt.tol[k]; });
+      if (reduce) { AX.forEach(function (k) { cur[k] = tgt[k] = dest[k]; vel[k] = 0; acc[k] = 0; }); syncNow(); return Promise.resolve(); }
+      // scale every axis so they all arrive together: the slowest axis sets the duration
+      var T = 0.001, vmx = {}, amx = {}, r = {};
+      AX.forEach(function (k) { r[k] = Math.abs(dest[k] - cur[k]) / (k === 'y' && opt.vy ? opt.vy : VM[k]); T = Math.max(T, r[k]); });
+      AX.forEach(function (k) { var f = Math.max(r[k] / T, 0.3); vmx[k] = (k === 'y' && opt.vy ? opt.vy : VM[k]) * f; amx[k] = AM[k] * f; });
       return new Promise(function (resolve) {
-        mvn = { from: from, to: dest, win: win, t0: performance.now(), dur: dur * 1000, resolve: resolve };
-        AX.forEach(function (k) { vel[k] = 0; }); kick();
+        mvn = { to: dest, vm: vmx, am: amx, tol: tol, rest: !!opt.rest, gate: opt.style === 'upover', resolve: resolve };
+        kick();
       });
     }
     var gpos = function (it) { return { x: it.x, y: it.y + GRASP, z: it.z + HANDLE_Z }; };
     var slotPos = function (it) { return { x: it.hx, y: 0, z: it.hz }; };
     var stagePos = { x: STAGE.x, y: STAGE.h, z: STAGE.z };
-    var grip = function (open) { return doMove({ g: open }, { dur: 0.26 }); };
+    var grip = function (open) { return doMove({ g: open }, { tol: { g: 0.3 } }); };
 
     async function grab(it) {
       it.fix = true;
       var P = gpos(it), p = pol(P);
       state = 'APPROACH'; await doMove({ psi: p.psi, rho: p.rho, y: SAFE, g: 1 }, { style: cur.y < SAFE - 0.4 ? 'upover' : 'direct' });
-      state = 'PICK'; await doMove({ y: P.y }, { vy: 4.4 });
+      state = 'PICK'; await doMove({ y: P.y }, { vy: 7.5 });
       await grip(0); held = it;
-      state = 'LIFT'; await doMove({ y: SAFE }, { vy: 5.4 });
+      state = 'LIFT'; await doMove({ y: SAFE }, { vy: 9, tol: { y: 0.45 } });
     }
     async function put(it, pos, afterRelease) {
       var P = gpos(pos), p = pol(P), dest = pos === stagePos;
       toStage = dest;
       state = 'CARRY'; await doMove({ psi: p.psi, rho: p.rho, y: SAFE, g: 0 });
-      state = 'PLACE'; await doMove({ y: P.y }, { vy: 4.4 });
+      state = 'PLACE'; await doMove({ y: P.y }, { vy: 7.5 });
       var h = held; held = null; h.x = pos.x; h.y = pos.y; h.z = pos.z; h.fix = false; dirty = true;
       await grip(1);
       if (afterRelease) afterRelease();
-      state = 'RETREAT'; await doMove({ y: SAFE, g: 1 }, { vy: 5.4 });
+      state = 'RETREAT'; await doMove({ y: SAFE, g: 1 }, { vy: 9, tol: { y: 0.45 } });
       toStage = false;
     }
-    async function goHome() { state = 'IDLE'; await doMove({ psi: HOME.psi, rho: HOME.rho, y: HOME.y, g: 0.5 }); }
+    async function goHome() { state = 'IDLE'; await doMove({ psi: HOME.psi, rho: HOME.rho, y: HOME.y, g: 0.5 }, { rest: true }); }
 
     async function returnStage() {
       var out = byId[onStage];
